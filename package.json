@@ -1,0 +1,16 @@
+{
+  "name": "wix-order-console",
+  "version": "1.0.0",
+  "description": "Multi-account Wix order console with stop and resume.",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "test": "node test/runner.test.js"
+  },
+  "dependencies": {
+    "puppeteer-core": "^23.11.1"
+  },
+  "devDependencies": {
+    "electron": "^33.2.1"
+  }
+}

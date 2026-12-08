@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Wix Order Console</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <div class="logo" aria-hidden="true">W</div>
+      <div>
+        <h1>Wix Order Console</h1>
+        <p class="tagline">Multi-account order dispatch</p>
+      </div>
+    </div>
+    <div id="state" class="state" data-state="idle"><i></i><span id="state-text">Idle</span></div>
+    <div class="actions">
+      <button id="btn-start" class="btn btn-amber" type="button">Start all</button>
+      <button id="btn-stop" class="btn btn-stop" type="button">Stop</button>
+      <button id="btn-resume" class="btn btn-amber" type="button">Resume</button>
+      <button id="btn-restart" class="btn" type="button">Restart</button>
+    </div>
+  </header>
+
+  <section class="stats" aria-label="Totals">
+    <div class="stat"><span class="label">Recipients</span><b id="st-recipients">0</b></div>
+    <div class="stat"><span class="label">Created</span><b id="st-created" class="good">0</b></div>
+    <div class="stat"><span class="label">Pending</span><b id="st-pending">0</b></div>
+    <div class="stat"><span class="label">Accounts active</span><b id="st-active">0/0</b></div>
+    <div class="stat stat-wide">
+      <div class="stat-head"><span class="label">Progress</span><span id="st-percent" class="pct">0%</span></div>
+      <div class="meter"><i id="st-bar"></i></div>
+      <span id="st-failed" class="failed-note" hidden></span>
+    </div>
+  </section>
+
+  <main class="panels">
+    <!-- Accounts -->
+    <section class="panel" aria-labelledby="h-accounts">
+      <div class="panel-head">
+        <h2 id="h-accounts">Accounts</h2>
+        <div class="head-actions">
+          <button id="btn-open-all" class="btn btn-sm" type="button">Open all</button>
+          <button id="btn-import-accounts" class="btn btn-sm" type="button">Import</button>
+          <button id="btn-add-accounts" class="btn btn-sm btn-amber" type="button">+ Add</button>
+        </div>
+      </div>
+      <div id="account-list" class="list"></div>
+      <p id="accounts-empty" class="empty">No accounts yet.<br>Click "+ Add" and enter email:password.</p>
+    </section>
+
+    <!-- Recipients of the selected account -->
+    <section class="panel" aria-labelledby="h-recipients">
+      <div class="panel-head">
+        <div class="titles">
+          <h2 id="h-recipients">Recipients</h2>
+          <span id="recipients-owner" class="owner"></span>
+        </div>
+        <div class="head-actions">
+          <button id="btn-import-recipients" class="btn btn-sm" type="button">Import</button>
+          <button id="btn-add-recipients" class="btn btn-sm btn-amber" type="button">+ Add</button>
+        </div>
+      </div>
+      <div class="toolbar">
+        <div class="seg" role="tablist" aria-label="Filter recipients" id="filters">
+          <button type="button" data-filter="all" class="on">All</button>
+          <button type="button" data-filter="pending">Pending</button>
+          <button type="button" data-filter="created">Created</button>
+          <button type="button" data-filter="failed">Failed</button>
+        </div>
+        <input id="search" class="search" type="search" placeholder="Search..." autocomplete="off" aria-label="Search recipients">
+        <button id="btn-retry" class="btn btn-sm" type="button">Retry failed</button>
+        <button id="btn-clear-created" class="btn btn-sm" type="button">Clear created</button>
+        <button id="btn-clear-all" class="btn btn-sm btn-danger" type="button">Clear all</button>
+      </div>
+      <div id="recipient-list" class="list rows"></div>
+      <p id="recipients-empty" class="empty"></p>
+    </section>
+
+    <!-- Item + settings -->
+    <section class="panel config" aria-label="Item and settings">
+      <div class="panel-head">
+        <div class="seg" role="tablist" id="tabs">
+          <button type="button" data-tab="item" class="on">Item</button>
+          <button type="button" data-tab="settings">Settings</button>
+        </div>
+      </div>
+
+      <div id="tab-item" class="tab">
+        <label for="item-name">Item name</label>
+        <input id="item-name" type="text" autocomplete="off" placeholder="Custom gold ring">
+        <label for="item-price">Price</label>
+        <input id="item-price" type="text" inputmode="decimal" autocomplete="off" placeholder="49.99">
+        <label for="item-info">Item info <span class="opt">optional</span></label>
+        <input id="item-info" type="text" autocomplete="off" placeholder="Shown under the item name">
+        <p class="note">The same item is used for every account. Each account creates orders only for its own recipients.</p>
+      </div>
+
+      <div id="tab-settings" class="tab" hidden>
+        <label for="chrome-path">Chrome path <span class="opt">optional</span></label>
+        <input id="chrome-path" type="text" autocomplete="off" placeholder="Auto-detect">
+        <label class="check" for="close-done">
+          <input id="close-done" type="checkbox">
+          <span>Close an account's Chrome when all its orders are created</span>
+        </label>
+        <p class="note">Chrome windows also close when you quit the app. Settings apply from the next start.</p>
+      </div>
+    </section>
+  </main>
+
+  <section class="panel activity" aria-labelledby="h-activity">
+    <div class="panel-head">
+      <h2 id="h-activity">Activity</h2>
+      <button id="btn-clear-log" class="btn btn-sm" type="button">Clear</button>
+    </div>
+    <pre id="log" class="log" tabindex="0"></pre>
+  </section>
+
+  <dialog id="dlg-accounts" class="dlg">
+    <form method="dialog">
+      <h3>Add accounts</h3>
+      <p class="note">One account per line as email:password.</p>
+      <textarea id="accounts-text" rows="8" spellcheck="false" autocomplete="off" placeholder="name@example.com:password"></textarea>
+      <div class="dlg-actions">
+        <button class="btn" value="cancel" type="submit">Cancel</button>
+        <button id="accounts-confirm" class="btn btn-amber" value="ok" type="submit">Add accounts</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="dlg-recipients" class="dlg">
+    <form method="dialog">
+      <h3>Add recipients</h3>
+      <p id="recipients-dlg-note" class="note">One recipient per line as firstname,lastname,email.</p>
+      <textarea id="recipients-text" rows="10" spellcheck="false" autocomplete="off" placeholder="John,Doe,john.doe@example.com"></textarea>
+      <div class="dlg-actions">
+        <button class="btn" value="cancel" type="submit">Cancel</button>
+        <button id="recipients-confirm" class="btn btn-amber" value="ok" type="submit">Add recipients</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" hidden></div>
+  <script src="renderer.js"></script>
+</body>
+</html>
