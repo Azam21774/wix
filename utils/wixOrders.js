@@ -1,4 +1,5 @@
 'use strict';
+const { typeText } = require('./typing');
 /**
  * Wix order automation (ported 1:1 from index.js) wrapped in a factory so every
  * Chrome window / account gets its own logger and site id.
@@ -6,7 +7,7 @@
  *   const bot = createWixBot({ log, getSiteId });
  *   await bot.createOrderForCustomer(page, { itemName, itemPrice, itemInfo, customer, isFirst });
  */
-function createWixBot({ log = () => {}, getSiteId = () => null } = {}) {
+function createWixBot({ log = () => {}, getSiteId = () => null, getTypingDelay = () => 30 } = {}) {
   // Orders list URL for the site this page belongs to (used only as a fallback
   // when the sidebar navigation fails).
   const ordersUrl = (page) => {
@@ -21,8 +22,14 @@ function createWixBot({ log = () => {}, getSiteId = () => null } = {}) {
     return page.evaluate((sel) => {
       const el = document.querySelector(sel);
       if (!el) return null;
-      el.scrollIntoView({ block: 'center', inline: 'center' });
-      const rect = el.getBoundingClientRect();
+      // Scroll only when the element is actually outside the window, and jump instead of
+      // animating. Scrolling to "center" on every check made the pages jitter constantly.
+      let rect = el.getBoundingClientRect();
+      const outside = rect.top < 0 || rect.left < 0 || rect.bottom > innerHeight || rect.right > innerWidth;
+      if (outside) {
+        el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+        rect = el.getBoundingClientRect();
+      }
       const disabled =
         el.disabled ||
         el.getAttribute('aria-disabled') === 'true' ||
@@ -39,7 +46,7 @@ function createWixBot({ log = () => {}, getSiteId = () => null } = {}) {
     // element directly. This behaves exactly like a physical mouse click and
     // is more reliable for buttons that sit under sticky headers, tooltips,
     // or that only respond to genuine pointer events.
-    await page.mouse.move(x, y, { steps: 15 });
+    await page.mouse.move(x, y, { steps: 4 });
     await new Promise(r => setTimeout(r, 80));
     await page.mouse.down();
     await new Promise(r => setTimeout(r, 60));
@@ -91,7 +98,7 @@ function createWixBot({ log = () => {}, getSiteId = () => null } = {}) {
         return rect.width > 0 && rect.height > 0;
       });
       if (btn) {
-        btn.scrollIntoView({ block: 'center', inline: 'center' });
+        btn.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
         btn.click();
         return true;
       }
@@ -107,37 +114,36 @@ function createWixBot({ log = () => {}, getSiteId = () => null } = {}) {
     // CSS class / aria-busy / spinner instead of the real `disabled` attribute,
     // so we check all of those, then require the button to stay "ready" for a
     // short period (stableMs) before we trust it.
-    const isReady = () => page.evaluate((sel) => {
+    // The whole check runs INSIDE Chrome (one puppeteer call per wait instead of a
+    // round trip every 150 ms), which keeps several windows from flooding the app.
+    if (stableMs <= 0) timeout = Math.max(timeout, 50);
+    return page.waitForFunction((sel, stable, key) => {
       const el = document.querySelector(sel);
-      if (!el) return false;
-      const rect = el.getBoundingClientRect();
-      if (rect.width === 0 || rect.height === 0) return false;
-      const cs = getComputedStyle(el);
-      const cls = (el.className && el.className.toString ? el.className.toString() : '').toLowerCase();
-      const busy =
-        el.disabled ||
-        el.getAttribute('aria-disabled') === 'true' ||
-        el.getAttribute('aria-busy') === 'true' ||
-        el.getAttribute('data-disabled') === 'true' ||
-        cs.pointerEvents === 'none' ||
-        parseFloat(cs.opacity) < 0.9 ||
-        /disabled|loading|busy/.test(cls) ||
-        !!el.querySelector('[data-hook*="loader"], [data-hook*="spinner"], [class*="loader"], [class*="spinner"]');
-      return !busy;
-    }, selector).catch(() => false);
-
-    const deadline = Date.now() + timeout;
-    let readySince = null;
-    while (Date.now() < deadline) {
-      if (await isReady()) {
-        if (readySince === null) readySince = Date.now();
-        if (Date.now() - readySince >= stableMs) return true;
-      } else {
-        readySince = null;
+      const store = window.__wocReady || (window.__wocReady = {});
+      let ready = false;
+      if (el) {
+        const rect = el.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) {
+          const cs = getComputedStyle(el);
+          const cls = (el.className && el.className.toString ? el.className.toString() : '').toLowerCase();
+          const busy =
+            el.disabled ||
+            el.getAttribute('aria-disabled') === 'true' ||
+            el.getAttribute('aria-busy') === 'true' ||
+            el.getAttribute('data-disabled') === 'true' ||
+            cs.pointerEvents === 'none' ||
+            parseFloat(cs.opacity) < 0.9 ||
+            /disabled|loading|busy/.test(cls) ||
+            !!el.querySelector('[data-hook*="loader"], [data-hook*="spinner"], [class*="loader"], [class*="spinner"]');
+          ready = !busy;
+        }
       }
-      await new Promise(r => setTimeout(r, 150));
-    }
-    return false;
+      if (!ready) { delete store[key]; return false; }
+      if (!store[key]) store[key] = performance.now();
+      return performance.now() - store[key] >= stable;
+    }, { timeout, polling: 150 }, selector, stableMs, `${selector}#${Date.now()}${Math.random()}`)
+      .then(() => true)
+      .catch(() => false);
   }
 
   async function isButtonBusy(page, selector) {
@@ -172,14 +178,14 @@ function createWixBot({ log = () => {}, getSiteId = () => null } = {}) {
     await robustClick(page, selector);
   }
 
-  async function smartType(page, selector, text, { timeout = 20000, delay = 30 } = {}) {
+  async function smartType(page, selector, text, { timeout = 20000 } = {}) {
     // Smart wait: field must be visible; after typing we verify the value really
     // landed in the field and retype if it didn't.
     await page.waitForSelector(selector, { visible: true, timeout, polling: 100 });
     for (let attempt = 1; attempt <= 3; attempt++) {
       await page.click(selector, { clickCount: 3 });
       await page.evaluate((sel) => { const el = document.querySelector(sel); if (el && el.select) el.select(); }, selector).catch(() => {});
-      await page.type(selector, text, { delay });
+      await typeText(page, selector, text, getTypingDelay());
       const value = await page.$eval(selector, el => el.value).catch(() => null);
       if (value === text || value === null) return;
       log(`Field "${selector}" did not hold the typed value - retrying (${attempt})...`);
@@ -313,18 +319,18 @@ function createWixBot({ log = () => {}, getSiteId = () => null } = {}) {
     log('Filling item name...');
     await page.waitForSelector('input[name="title"]', { visible: true, timeout: 20000 });
     await page.click('input[name="title"]', { clickCount: 3 });
-    await page.type('input[name="title"]', itemName, { delay: 30 });
+    await typeText(page, 'input[name="title"]', itemName, getTypingDelay());
 
     log('Filling item price...');
     await page.waitForSelector('input[name="price"]', { visible: true, timeout: 20000 });
     await page.click('input[name="price"]', { clickCount: 3 });
-    await page.type('input[name="price"]', itemPrice, { delay: 30 });
+    await typeText(page, 'input[name="price"]', itemPrice, getTypingDelay());
 
     if (itemInfo) {
       log('Filling item info...');
       await page.waitForSelector('input[name="info"]', { visible: true, timeout: 20000 });
       await page.click('input[name="info"]', { clickCount: 3 });
-      await page.type('input[name="info"]', itemInfo, { delay: 30 });
+      await typeText(page, 'input[name="info"]', itemInfo, getTypingDelay());
     } else {
       log('info.txt is empty/missing - skipping item info (it is optional).');
     }
@@ -345,17 +351,17 @@ function createWixBot({ log = () => {}, getSiteId = () => null } = {}) {
     log('Filling customer first name...');
     await page.waitForSelector('div[data-hook="first-name-input"] input[data-hook="wsr-input"]', { visible: true, timeout: 20000 });
     await page.click('div[data-hook="first-name-input"] input[data-hook="wsr-input"]', { clickCount: 3 });
-    await page.type('div[data-hook="first-name-input"] input[data-hook="wsr-input"]', firstName, { delay: 30 });
+    await typeText(page, 'div[data-hook="first-name-input"] input[data-hook="wsr-input"]', firstName, getTypingDelay());
 
     log('Filling customer last name...');
     await page.waitForSelector('div[data-hook="last-name-input"] input[data-hook="wsr-input"]', { visible: true, timeout: 20000 });
     await page.click('div[data-hook="last-name-input"] input[data-hook="wsr-input"]', { clickCount: 3 });
-    await page.type('div[data-hook="last-name-input"] input[data-hook="wsr-input"]', lastName, { delay: 30 });
+    await typeText(page, 'div[data-hook="last-name-input"] input[data-hook="wsr-input"]', lastName, getTypingDelay());
 
     log('Filling customer email...');
     await page.waitForSelector('div[data-hook="email-input-0"] input[data-hook="wsr-input"]', { visible: true, timeout: 20000 });
     await page.click('div[data-hook="email-input-0"] input[data-hook="wsr-input"]', { clickCount: 3 });
-    await page.type('div[data-hook="email-input-0"] input[data-hook="wsr-input"]', customerEmail, { delay: 30 });
+    await typeText(page, 'div[data-hook="email-input-0"] input[data-hook="wsr-input"]', customerEmail, getTypingDelay());
 
     log('Clicking "Save"...');
     await robustClick(page, 'button[data-hook="baseModalLayout-primary-button"]');

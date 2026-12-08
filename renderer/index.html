@@ -10,14 +10,19 @@
 <body>
   <header class="top">
     <div class="brand">
-      <div class="logo" aria-hidden="true">W</div>
+      <img class="logo" src="logo.png" alt="" width="40" height="40">
       <div>
         <h1>Wix Order Console</h1>
         <p class="tagline">Multi-account order dispatch</p>
       </div>
     </div>
     <div id="state" class="state" data-state="idle"><i></i><span id="state-text">Idle</span></div>
+    <span id="hint" class="hint"></span>
     <div class="actions">
+      <div class="license-chip" title="Your license">
+        <span id="lic-text"></span>
+        <button id="btn-logout" class="btn btn-sm" type="button">Log out</button>
+      </div>
       <button id="btn-start" class="btn btn-amber" type="button">Start all</button>
       <button id="btn-stop" class="btn btn-stop" type="button">Stop</button>
       <button id="btn-resume" class="btn btn-amber" type="button">Resume</button>
@@ -29,7 +34,7 @@
     <div class="stat"><span class="label">Recipients</span><b id="st-recipients">0</b></div>
     <div class="stat"><span class="label">Created</span><b id="st-created" class="good">0</b></div>
     <div class="stat"><span class="label">Pending</span><b id="st-pending">0</b></div>
-    <div class="stat"><span class="label">Accounts active</span><b id="st-active">0/0</b></div>
+    <div class="stat"><span class="label">Logged in</span><b id="st-active">0/0</b><span id="st-running" class="sub"></span></div>
     <div class="stat stat-wide">
       <div class="stat-head"><span class="label">Progress</span><span id="st-percent" class="pct">0%</span></div>
       <div class="meter"><i id="st-bar"></i></div>
@@ -52,7 +57,7 @@
       <p id="accounts-empty" class="empty">No accounts yet.<br>Click "+ Add" and enter email:password.</p>
     </section>
 
-    <!-- Recipients of the selected account -->
+    <!-- One recipient list shared by every account -->
     <section class="panel" aria-labelledby="h-recipients">
       <div class="panel-head">
         <div class="titles">
@@ -73,7 +78,7 @@
         </div>
         <input id="search" class="search" type="search" placeholder="Search..." autocomplete="off" aria-label="Search recipients">
         <button id="btn-retry" class="btn btn-sm" type="button">Retry failed</button>
-        <button id="btn-clear-created" class="btn btn-sm" type="button">Clear created</button>
+        <button id="btn-clear-created" class="btn btn-sm" type="button" title="Sets every created recipient back to Pending. Nothing is deleted and no Wix order is cancelled.">Remove all from Created</button>
         <button id="btn-clear-all" class="btn btn-sm btn-danger" type="button">Clear all</button>
       </div>
       <div id="recipient-list" class="list rows"></div>
@@ -96,17 +101,35 @@
         <input id="item-price" type="text" inputmode="decimal" autocomplete="off" placeholder="49.99">
         <label for="item-info">Item info <span class="opt">optional</span></label>
         <input id="item-info" type="text" autocomplete="off" placeholder="Shown under the item name">
-        <p class="note">The same item is used for every account. Each account creates orders only for its own recipients.</p>
+        <p class="note">The same item is used for every account. All accounts take recipients from one shared list: recipient 1 goes to Chrome 1, 2 to Chrome 2, and so on; after that each Chrome takes the next recipient as soon as it is free.</p>
       </div>
 
       <div id="tab-settings" class="tab" hidden>
+        <div class="two">
+          <div>
+            <label for="typing-delay">Typing speed (ms)</label>
+            <input id="typing-delay" type="text" inputmode="numeric" autocomplete="off" placeholder="30">
+          </div>
+          <div>
+            <label for="parallel">Accounts at once</label>
+            <input id="parallel" type="text" inputmode="numeric" autocomplete="off" placeholder="0">
+          </div>
+        </div>
+        <p class="note"><b>Typing speed:</b> 0 types the whole text instantly. Any other number types one character at a time, waiting that many milliseconds between characters. It applies from the next field that is typed, even while running.</p>
+        <p class="note"><b>Accounts at once:</b> how many Chrome windows work at the same time. The others wait in the queue. Lower it if the PC lags. 0 means all accounts together.</p>
+
         <label for="chrome-path">Chrome path <span class="opt">optional</span></label>
         <input id="chrome-path" type="text" autocomplete="off" placeholder="Auto-detect">
         <label class="check" for="close-done">
           <input id="close-done" type="checkbox">
           <span>Close an account's Chrome when all its orders are created</span>
         </label>
-        <p class="note">Chrome windows also close when you quit the app. Settings apply from the next start.</p>
+        <p class="note">Chrome windows also close when you quit the app.</p>
+        <label class="check" for="block-images">
+          <input id="block-images" type="checkbox">
+          <span>Lighter Chrome: don't load images while orders run</span>
+        </label>
+        <p class="note">Uses less CPU and memory with several windows. Analytics and videos are always blocked while orders run. The login page is never affected.</p>
       </div>
     </section>
   </main>
@@ -134,7 +157,7 @@
   <dialog id="dlg-recipients" class="dlg">
     <form method="dialog">
       <h3>Add recipients</h3>
-      <p id="recipients-dlg-note" class="note">One recipient per line as firstname,lastname,email.</p>
+      <p id="recipients-dlg-note" class="note">One recipient per line as firstname,lastname,email. They go into the shared list used by every account.</p>
       <textarea id="recipients-text" rows="10" spellcheck="false" autocomplete="off" placeholder="John,Doe,john.doe@example.com"></textarea>
       <div class="dlg-actions">
         <button class="btn" value="cancel" type="submit">Cancel</button>

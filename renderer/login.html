@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Wix Order Console · Log in</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body class="login-body">
+  <main class="login-card">
+    <img class="login-logo" src="logo.png" alt="" width="64" height="64">
+    <h1>Wix Order Console</h1>
+    <p class="tagline">Log in with your license</p>
+
+    <div id="checking" class="login-checking" hidden>
+      <span class="spinner" aria-hidden="true"></span>
+      <span>Checking your license...</span>
+    </div>
+
+    <form id="form" class="login-form" novalidate hidden>
+      <label class="field">
+        <span class="label">Username</span>
+        <input id="username" type="text" autocomplete="username" spellcheck="false" maxlength="64" required>
+      </label>
+      <label class="field">
+        <span class="label">License key</span>
+        <input id="key" type="text" autocomplete="off" spellcheck="false" placeholder="XXXXX-XXXXX-XXXXX-XXXXX" maxlength="40" required>
+      </label>
+      <p id="msg" class="login-msg" role="alert" hidden></p>
+      <button id="submit" class="btn btn-amber login-btn" type="submit">Log in</button>
+      <button id="retry" class="btn login-btn" type="button" hidden>Try again</button>
+    </form>
+
+    <p class="login-foot">A license key works on one PC. <span id="device" class="device"></span></p>
+  </main>
+  <script src="login.js"></script>
+</body>
+</html>

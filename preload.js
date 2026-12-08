@@ -17,9 +17,17 @@ contextBridge.exposeInMainWorld('api', {
   listRecipients: call('recipients:list'),
   clearRecipients: call('recipients:clear'),
   retryFailed: call('recipients:retryFailed'),
+  uncreate: call('recipients:uncreate'),
   start: call('job:start'),
   stop: call('job:stop'),
   restart: call('job:restart'),
+  license: {
+    info: call('license:info'),
+    check: call('license:check'),
+    activate: call('license:activate'),
+    logout: call('license:logout'),
+    onUpdate: (cb) => ipcRenderer.on('license:update', (_e, info) => cb(info)),
+  },
   onUpdate: (cb) => ipcRenderer.on('runner:update', (_e, snap) => cb(snap)),
-  onLog: (cb) => ipcRenderer.on('runner:log', (_e, entry) => cb(entry)),
+  onLog: (cb) => ipcRenderer.on('runner:log', (_e, entries) => cb(entries)),
 });

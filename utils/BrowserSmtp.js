@@ -9,11 +9,45 @@
 const fs = require('fs');
 const { spawn } = require('child_process');
 const puppeteer = require('puppeteer-core');
+const { typeText } = require('./typing');
 
 const LOGIN_URL = 'https://users.wix.com/signin';
 const SALES_SELECTOR = 'a[data-hook="giza-sidebar-item-sub-menu-cluster-sales/sidebar-item"]';
 
+const SKIP_TARGETS = new Set(['service_worker', 'shared_worker', 'background_page', 'worker']);
+
+const DISABLED_FEATURES = [
+  'Translate', 'MediaRouter', 'OptimizationGuideModelDownloading', 'CalculateNativeWinOcclusion',
+  'IsolateOrigins', 'site-per-process', 'BackForwardCache', 'AutofillServerCommunication',
+  'InterestFeedContentSuggestions', 'PrivacySandboxSettings4',
+];
+
+/**
+ * Requests that are blocked inside Chrome itself while orders run (no round trip through
+ * the app, so blocking costs nothing). Only analytics/telemetry and video/audio: none of them
+ * are needed to create an order, but they keep the CPU and network busy in every window.
+ */
+const BLOCK_ALWAYS = [
+  '*google-analytics.com*', '*googletagmanager.com*', '*doubleclick.net*', '*googleadservices.com*',
+  '*connect.facebook.net*', '*hotjar.com*', '*fullstory.com*', '*clarity.ms*', '*nr-data.net*',
+  '*sentry.io*', '*sentry-cdn.com*', '*frog.wix.com*',
+  '*.mp4', '*.mp4?*', '*.webm', '*.webm?*', '*.m3u8*', '*.mp3', '*.mp3?*',
+];
+const BLOCK_IMAGES = [
+  '*.png', '*.png?*', '*.jpg', '*.jpg?*', '*.jpeg', '*.jpeg?*', '*.gif', '*.gif?*', '*.webp', '*.webp?*', '*.avif', '*.avif?*',
+  '*static.wixstatic.com/media/*',
+];
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** Rejects instead of waiting forever, so a stuck Chrome call can never freeze an account. */
+function withTimeout(promise, ms, label) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} timed out after ${Math.round(ms / 1000)}s.`)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
 
 function findChrome(custom) {
   const c = [];
@@ -71,9 +105,37 @@ class BrowserSmtp {
       `--user-data-dir=${profileDir}`,
       '--no-first-run',
       '--no-default-browser-check',
+      // keep windows that are hidden behind others running at full speed (no throttled timers)
       '--disable-backgrounding-occluded-windows',
       '--disable-renderer-backgrounding',
       '--disable-background-timer-throttling',
+      // switch off everything an automation window does not need, so several windows stay light
+      '--disable-extensions',
+      '--disable-sync',
+      '--disable-background-networking',
+      '--disable-component-update',
+      '--disable-default-apps',
+      '--disable-domain-reliability',
+      '--disable-client-side-phishing-detection',
+      '--disable-breakpad',
+      '--disable-hang-monitor',
+      '--disable-notifications',
+      '--disable-print-preview',
+      '--disable-search-engine-choice-screen',
+      '--metrics-recording-only',
+      '--no-service-autorun',
+      '--no-pings',
+      '--mute-audio',
+      // fewer animations and no smooth scrolling = much less repainting in every window
+      '--force-prefers-reduced-motion',
+      '--disable-smooth-scrolling',
+      // CDP messages are never rate limited (puppeteer drives the tabs through them)
+      '--disable-ipc-flooding-protection',
+      // RAM/CPU: the Wix dashboard embeds many iframes from other domains; with site isolation
+      // each of them is a separate renderer process (and a separate puppeteer session).
+      // Keeping them in the tab's own process roughly halves the processes and memory per window.
+      // BackForwardCache would keep old pages alive in memory; this window never goes "back".
+      `--disable-features=${DISABLED_FEATURES.join(',')}`,
       `--window-position=${40 * windowIndex},${30 * windowIndex}`,
       url,
     ];
@@ -106,18 +168,50 @@ class BrowserSmtp {
   }
 
   // ---------- puppeteer session ----------
-  connect(port) {
-    return puppeteer.connect({ browserURL: `http://127.0.0.1:${port}`, defaultViewport: null });
+  /** Connects to the Chrome on this port. Never hangs: 2 tries of 20s each. */
+  async connect(port) {
+    let lastError;
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      const pending = puppeteer.connect({
+        browserURL: `http://127.0.0.1:${port}`,
+        defaultViewport: null,
+        protocolTimeout: 60000,
+        // Do not attach to service workers / shared workers: puppeteer would open a debugging
+        // session for each one and stream all their events into the app for nothing.
+        targetFilter: (t) => !SKIP_TARGETS.has(t.type()),
+      });
+      try {
+        return await withTimeout(pending, 20000, 'connecting to Chrome');
+      } catch (err) {
+        lastError = err;
+        pending.then((b) => b.disconnect()).catch(() => {}); // drop a late connection
+        await sleep(800);
+      }
+    }
+    throw new Error(`${lastError.message} Close any dialog inside that Chrome window and try again.`);
   }
 
   async disconnect(browser) {
-    try { await browser.disconnect(); } catch { /* already gone */ }
+    try { await withTimeout(Promise.resolve(browser.disconnect()), 4000, 'Disconnecting'); } catch { /* already gone */ }
+  }
+
+  /** Page targets of a connected Chrome (no tab is attached yet, so this can never hang). */
+  _pageTargets(browser) {
+    return browser.targets().filter((t) => t.type() === 'page' && !t.url().startsWith('devtools://'));
+  }
+
+  tabUrls(browser) {
+    return this._pageTargets(browser).map((t) => t.url() || '(blank)');
   }
 
   async getMainPage(browser) {
-    const pages = await browser.pages();
-    const real = pages.filter((p) => !p.url().startsWith('devtools://'));
-    return real[0] || browser.newPage();
+    for (const t of this._pageTargets(browser)) {
+      try {
+        const page = await withTimeout(t.page(), 8000, 'Attaching to the Chrome tab');
+        if (page) return page;
+      } catch { /* try the next tab */ }
+    }
+    return withTimeout(browser.newPage(), 10000, 'Opening a Chrome tab');
   }
 
   async maximize(page) {
@@ -138,21 +232,62 @@ class BrowserSmtp {
   /** True when this page is a Wix site dashboard (the sidebar "Sales" item exists). */
   async isDashboardReady(page) {
     try {
-      return /manage\.wix\.com/.test(page.url()) && !!(await page.$(SALES_SELECTOR));
+      if (!/manage\.wix\.com/.test(page.url())) return false;
+      return !!(await withTimeout(page.$(SALES_SELECTOR), 6000, 'checking the dashboard tab'));
     } catch {
       return false;
     }
   }
 
+  /** The tab that shows a Wix site dashboard, or null. Only Wix tabs are inspected, each with a time limit. */
   async findDashboardPage(browser) {
-    for (const p of await browser.pages()) {
+    const pages = await withTimeout(browser.pages(), 15000, 'listing the Chrome tabs');
+    for (const p of pages.filter((x) => /manage\.wix\.com/.test(x.url()))) {
       if (await this.isDashboardReady(p)) return p;
     }
     return null;
   }
 
+  /**
+   * Makes the tab behave as if its window were in front and focused, even when other Chrome
+   * windows are stacked on top of it. Without this a covered window can stall (paused rendering,
+   * missing focus events), which is what made several windows lag. The CDP session is kept
+   * attached on purpose: the emulation lasts only as long as the session does.
+   */
+  async keepActive(page) {
+    try {
+      const session = page.createCDPSession ? await page.createCDPSession() : await page.target().createCDPSession();
+      await withTimeout(session.send('Emulation.setFocusEmulationEnabled', { enabled: true }), 5000, 'Enabling background mode');
+      await session.send('Page.setWebLifecycleState', { state: 'active' }).catch(() => {});
+      return true;
+    } catch {
+      return false; // not essential: the window then simply behaves as before
+    }
+  }
+
+  /**
+   * Blocks analytics and video (and images, if chosen in Settings) inside this tab.
+   * Uses the tab's existing puppeteer session, which already has the Network domain on,
+   * so no extra event stream is opened. Only used while orders run, never on the login page
+   * (the login captcha needs its images).
+   */
+  async lighten(page, { blockImages = false } = {}) {
+    const urls = blockImages ? [...BLOCK_ALWAYS, ...BLOCK_IMAGES] : BLOCK_ALWAYS;
+    try {
+      let client = typeof page._client === 'function' ? page._client() : null;
+      if (!client) {
+        client = page.createCDPSession ? await page.createCDPSession() : await page.target().createCDPSession();
+        await client.send('Network.enable');
+      }
+      await withTimeout(client.send('Network.setBlockedURLs', { urls }), 5000, 'Blocking extras');
+      return true;
+    } catch {
+      return false; // not essential
+    }
+  }
+
   // ---------- Wix sign-in (fills only, never submits the final login) ----------
-  async fillLogin(page, email, password) {
+  async fillLogin(page, email, password, typingDelay = 30) {
     await page.goto(LOGIN_URL, { waitUntil: 'domcontentloaded' }).catch(() => {});
     const EMAIL = 'input[name="email"]';
     const deadline = Date.now() + 30000;
@@ -164,7 +299,7 @@ class BrowserSmtp {
     if (!formShown) throw new Error('Wix sign-in form did not appear.');
 
     await page.click(EMAIL, { clickCount: 3 });
-    await page.type(EMAIL, email, { delay: 50 });
+    await typeText(page, EMAIL, email, typingDelay);
 
     const SUBMIT = 'button[data-hook="emailStep.submitButton"]:not([disabled])';
     await page.waitForSelector(SUBMIT, { visible: true, timeout: 20000, polling: 100 });
@@ -173,9 +308,9 @@ class BrowserSmtp {
     const PASS = 'input[type="password"]';
     await page.waitForSelector(PASS, { visible: true, timeout: 30000, polling: 100 });
     await page.click(PASS, { clickCount: 3 });
-    await page.type(PASS, password, { delay: 50 });
+    await typeText(page, PASS, password, typingDelay);
     return 'filled';
   }
 }
 
-module.exports = { BrowserSmtp, LOGIN_URL, SALES_SELECTOR, findChrome };
+module.exports = { BrowserSmtp, LOGIN_URL, SALES_SELECTOR, findChrome, withTimeout };

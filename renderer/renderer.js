@@ -1,8 +1,15 @@
 'use strict';
-const $ = (id) => document.getElementById(id);
+// If an element is missing (for example an old index.html next to a new script) this returns a
+// harmless stand-in and warns, instead of crashing and leaving every button dead.
+const $ = (id) => {
+  const el = document.getElementById(id);
+  if (el) return el;
+  console.warn(`Wix Order Console: element #${id} is missing. renderer files are from different versions.`);
+  return document.createElement('div');
+};
 
 const STATUS_LABEL = {
-  idle: 'Not opened', opening: 'Opening Chrome', login: 'Waiting for login', ready: 'Logged in',
+  idle: 'Not opened', queued: 'Queued', opening: 'Opening Chrome', login: 'Waiting for login', ready: 'Logged in',
   connecting: 'Connecting', running: 'Running', paused: 'Stopped', done: 'Done',
   attention: 'Needs attention', error: 'Error', closed: 'Chrome closed',
 };
@@ -10,11 +17,8 @@ const RECIPIENT_LABEL = { pending: 'Pending', created: 'Created', failed: 'Faile
 const ROW_LIMIT = 400;
 
 let snap = null;
-let selectedId = null;
 let filter = 'all';
 let query = '';
-let recipients = [];
-let loadedFor = { id: null, rev: -1 };
 let toastTimer = null;
 let saveTimers = {};
 
@@ -55,15 +59,14 @@ function summary(r, noun) {
   toast(`${parts.join('. ')}.`, !r.added && !r.updated && (r.invalid > 0));
 }
 
-const selected = () => (snap ? snap.accounts.find((a) => a.id === selectedId) : null);
-
 // ---------- render: header + stats ----------
 function renderTop(s) {
   const st = s.stats;
   $('st-recipients').textContent = st.recipients;
   $('st-created').textContent = st.created;
-  $('st-pending').textContent = st.pending;
-  $('st-active').textContent = `${st.active}/${st.accounts}`;
+  $('st-pending').textContent = st.pending + st.working;
+  $('st-active').textContent = `${st.loggedIn}/${st.accounts}`;
+  $('st-running').textContent = s.running ? `${st.active} creating orders now` : '';
   const done = st.created + st.failed;
   const pct = st.recipients ? Math.round((done / st.recipients) * 100) : 0;
   $('st-percent').textContent = `${pct}%`;
@@ -75,140 +78,138 @@ function renderTop(s) {
   $('state').dataset.state = state;
   $('state-text').textContent = { stopping: 'Stopping', running: 'Running', stopped: 'Stopped', idle: 'Idle' }[state];
 
+  // Say plainly why nothing can start, instead of only greying the buttons out.
+  let hint = '';
+  if (!s.running) {
+    if (!st.accounts) hint = 'Add an account to begin.';
+    else if (!st.recipients) hint = 'Add recipients (+ Add in Recipients) to enable Start.';
+    else if (!st.pending) hint = st.failed ? 'All done. Use "Retry failed" or add recipients.' : 'All recipients are done. Add more to start again.';
+    else if (!st.loggedIn) hint = 'Log in to at least one Chrome window (Open and fill).';
+  }
+  $('hint').textContent = hint;
   $('btn-start').disabled = !s.canStart || s.canResume || s.stopping;
+  $('btn-start').title = hint;
   $('btn-resume').disabled = !s.canResume || s.stopping;
   $('btn-stop').disabled = !s.running || s.stopping;
   $('btn-stop').textContent = s.stopping ? 'Stopping' : 'Stop';
   $('btn-restart').disabled = s.running || !s.hasProgress;
   $('btn-open-all').disabled = !s.accounts.length;
+  $('btn-retry').disabled = !st.failed;
+  $('btn-clear-created').disabled = !st.created;
+  $('btn-clear-all').disabled = !st.recipients || s.running;
 }
 
 // ---------- render: accounts ----------
+let lastAccountsJson = '';
 function renderAccounts(s) {
+  const json = JSON.stringify(s.accounts);
+  if (json === lastAccountsJson) return; // nothing changed: skip the redraw
+  lastAccountsJson = json;
   const list = $('account-list');
-  list.replaceChildren();
-  for (const a of s.accounts) {
-    const busy = ['opening', 'connecting', 'running'].includes(a.status);
-    const pct = a.total ? Math.round(((a.created + a.failed) / a.total) * 100) : 0;
+  const frag = document.createDocumentFragment();
+  s.accounts.forEach((a, i) => {
+    const busy = ['queued', 'opening', 'connecting', 'running'].includes(a.status);
 
     const open = h('button', { className: 'btn btn-sm', type: 'button', textContent: 'Open and fill', disabled: busy });
-    open.addEventListener('click', async (e) => {
-      e.stopPropagation();
-      selectedId = a.id;
+    open.addEventListener('click', async () => {
       toast(`Opening Chrome for ${a.email}...`);
       const ok = await run(window.api.openFill, a.id);
       if (ok) toast('Chrome is open. Finish logging in there, then start.');
     });
     const remove = h('button', { className: 'x', type: 'button', textContent: '\u00d7', title: 'Remove account', disabled: busy });
-    remove.addEventListener('click', async (e) => {
-      e.stopPropagation();
-      if (confirm(`Remove ${a.email} and its ${plural(a.total, 'recipient')}?`)) await run(window.api.removeAccount, a.id);
+    remove.addEventListener('click', async () => {
+      if (confirm(`Remove ${a.email}? Recipients stay in the shared list.`)) await run(window.api.removeAccount, a.id);
     });
 
-    const count = h('span', { className: 'acct-count' }, `${a.created} of ${a.total} created`);
+    const count = h('span', { className: 'acct-count' }, `${a.created} created`);
     if (a.failed) count.append(' \u00b7 ', h('span', { className: 'bad', textContent: `${a.failed} failed` }));
 
-    const bar = h('div', { className: 'meter' }, h('i'));
-    bar.firstChild.style.width = `${pct}%`;
-
-    const card = h('div', { className: `acct${a.id === selectedId ? ' sel' : ''}` },
-      h('div', { className: 'acct-top' }, h('span', { className: 'acct-mail', textContent: a.email, title: a.email }), open, remove),
-      h('div', { className: 'acct-mid' }, h('span', { className: 'pill', textContent: STATUS_LABEL[a.status] || a.status }), count),
-      bar,
+    const card = h('div', { className: 'acct' },
+      h('div', { className: 'acct-top' }, h('span', { className: 'acct-mail', textContent: `Chrome ${i + 1} \u00b7 ${a.email}`, title: a.email }), open, remove),
+      h('div', { className: 'acct-mid' }, h('span', { className: 'pill', textContent: STATUS_LABEL[a.status] || a.status, dataset: { s: a.status } }), count),
     );
     if (a.message) card.append(h('p', { className: 'acct-msg', textContent: a.message }));
-    card.addEventListener('click', () => selectAccount(a.id));
-    list.append(card);
-  }
+    frag.append(card);
+  });
+  list.replaceChildren(frag);
   $('accounts-empty').hidden = s.accounts.length > 0;
 }
 
-// ---------- render: recipients ----------
+// ---------- render: recipients (one shared list) ----------
+let loadedKey = '';
+let loading = false;
+let reloadAgain = false;
 async function loadRecipients(force = false) {
-  const acc = selected();
-  if (!acc) { recipients = []; loadedFor = { id: null, rev: -1 }; renderRecipients(); return; }
-  if (!force && loadedFor.id === acc.id && loadedFor.rev === acc.rev) { markCurrent(); return; }
-  const data = await run(window.api.listRecipients, acc.id);
-  if (!data) return;
-  recipients = data.recipients;
-  loadedFor = { id: acc.id, rev: acc.rev };
-  renderRecipients();
-}
-
-function markCurrent() {
-  // The recipient being worked on right now is not part of rev changes, so refresh the highlight only.
-  renderRecipients();
-}
-
-function renderRecipients() {
-  const acc = selected();
-  const list = $('recipient-list');
-  list.replaceChildren();
-  $('recipients-owner').textContent = acc ? acc.email : '';
-  for (const b of $('filters').children) b.classList.toggle('on', b.dataset.filter === filter);
-
-  const noAcc = !acc;
-  for (const id of ['btn-import-recipients', 'btn-add-recipients']) $(id).disabled = noAcc;
-  $('btn-retry').disabled = noAcc || !acc.failed;
-  $('btn-clear-created').disabled = noAcc || !acc.created;
-  $('btn-clear-all').disabled = noAcc || !acc.total;
-
-  const empty = $('recipients-empty');
-  if (noAcc) {
-    empty.replaceChildren('Select an account to see its recipients.');
-    empty.hidden = false;
-    return;
+  const key = `${snap ? snap.rev : -1}|${filter}|${query}`;
+  if (!force && key === loadedKey) return;
+  if (loading) { reloadAgain = true; return; } // one request at a time
+  loading = true;
+  try {
+    const data = await run(window.api.listRecipients, { filter, query, limit: ROW_LIMIT });
+    if (data) { loadedKey = key; renderRecipients(data); }
+  } finally {
+    loading = false;
+    if (reloadAgain) { reloadAgain = false; loadRecipients(); }
   }
+}
 
-  const q = query.trim().toLowerCase();
-  const shown = recipients.filter((r) => (filter === 'all' || r.status === filter)
-    && (!q || `${r.firstName} ${r.lastName} ${r.email}`.toLowerCase().includes(q)));
+function renderRecipients(data) {
+  const list = $('recipient-list');
+  for (const b of $('filters').children) b.classList.toggle('on', b.dataset.filter === filter);
+  $('recipients-owner').textContent = `Shared by all accounts \u00b7 ${plural(data.total, 'recipient')}`;
 
-  for (const r of shown.slice(0, ROW_LIMIT)) {
-    const status = r.id === acc.current ? 'working' : r.status;
-    list.append(h('div', { className: 'row', title: r.error || '' },
+  const frag = document.createDocumentFragment();
+  for (const r of data.rows) {
+    const past = r.orders ? `${plural(r.orders, 'order')} created so far, last by ${r.lastOrderBy || '?'}${r.lastOrderAt ? ` on ${new Date(r.lastOrderAt).toLocaleString()}` : ''}` : '';
+    const act = h('span', { className: 'act' });
+    if (r.status === 'created') {
+      act.append(h('button', { className: 'btn btn-sm', type: 'button', textContent: 'Remove from Created', dataset: { uncreate: r.id }, title: 'Back to Pending so a new order can be created. The recipient and the existing Wix order are kept.' }));
+    } else if (r.orders) {
+      act.append(h('span', { className: 'hist', textContent: `${plural(r.orders, 'earlier order')}` }));
+    }
+    frag.append(h('div', { className: 'row', title: [r.error, past].filter(Boolean).join('\n') },
       h('span', { className: 'nm', textContent: `${r.firstName} ${r.lastName}` }),
       h('span', { className: 'em', textContent: r.email }),
-      h('span', { className: 'pill', textContent: RECIPIENT_LABEL[status], dataset: { s: status } }),
+      h('span', { className: 'by', textContent: r.by || '' }),
+      h('span', { className: 'pill', textContent: RECIPIENT_LABEL[r.status] || r.status, dataset: { s: r.status } }),
+      act,
     ));
   }
-  if (shown.length > ROW_LIMIT) list.append(h('div', { className: 'more', textContent: `Showing the first ${ROW_LIMIT} of ${shown.length}. Use search to narrow down.` }));
+  if (data.matched > data.rows.length) frag.append(h('div', { className: 'more', textContent: `Showing the first ${data.rows.length} of ${data.matched}. Use search to narrow down.` }));
+  list.replaceChildren(frag);
 
-  empty.hidden = shown.length > 0;
-  if (!shown.length) {
+  const empty = $('recipients-empty');
+  empty.hidden = data.rows.length > 0;
+  if (!data.rows.length) {
     empty.replaceChildren();
-    empty.append(recipients.length
-      ? 'No recipients match this filter.'
-      : 'No recipients for this account yet.', h('br'), recipients.length ? '' : 'Use "+ Add" or Import.');
+    empty.append(data.total ? 'No recipients match this filter.' : 'No recipients yet.', h('br'), data.total ? '' : 'Use "+ Add" or Import. Every account takes from this one list.');
   }
-}
-
-function selectAccount(id) {
-  selectedId = id;
-  renderAccounts(snap);
-  loadRecipients(true);
 }
 
 function render(s) {
   snap = s;
-  if (!selectedId || !s.accounts.some((a) => a.id === selectedId)) selectedId = s.accounts[0] ? s.accounts[0].id : null;
   renderTop(s);
   renderAccounts(s);
   loadRecipients();
 }
 
 // ---------- log ----------
-function addLog({ time, email, msg }) {
+function addLog(entries) {
   const log = $('log');
   const stick = log.scrollTop + log.clientHeight >= log.scrollHeight - 24;
-  const stamp = new Date(time).toLocaleTimeString([], { hour12: false });
-  const bad = /fail|error|could not/i.test(msg);
-  log.append(
-    h('span', { className: 't', textContent: `${stamp}  ` }),
-    h('span', { className: 'a', textContent: `${email}  ` }),
-    h('span', { className: bad ? 'bad' : '', textContent: `${msg}\n` }),
-  );
-  while (log.childNodes.length > 1500) log.firstChild.remove();
+  const frag = document.createDocumentFragment();
+  for (const { time, email, msg } of [].concat(entries)) {
+    const stamp = new Date(time).toLocaleTimeString([], { hour12: false });
+    const bad = /fail|error|could not/i.test(msg);
+    frag.append(
+      h('span', { className: 't', textContent: `${stamp}  ` }),
+      h('span', { className: 'a', textContent: `${email}  ` }),
+      h('span', { className: bad ? 'bad' : '', textContent: `${msg}\n` }),
+    );
+  }
+  log.append(frag);
+  let extra = log.childNodes.length - 1500;
+  while (extra-- > 0) log.firstChild.remove();
   if (stick) log.scrollTop = log.scrollHeight;
 }
 
@@ -232,6 +233,25 @@ function debounce(key, fn, ms = 350) {
   saveTimers[key] = setTimeout(fn, ms);
 }
 
+// ---------- license ----------
+let lic = null;
+function renderLicense() {
+  const el = $('lic-text');
+  if (!lic) { el.textContent = ''; return; }
+  el.replaceChildren();
+  el.append('Licensed to ', h('b', { textContent: lic.username || '?' }));
+  const at = Date.parse(lic.expiresAt || '');
+  if (Number.isFinite(at)) {
+    const left = at - Date.now();
+    const hrs = left / 3600000;
+    const text = left <= 0 ? 'expired'
+      : hrs < 1 ? `${Math.max(1, Math.round(left / 60000))} min left`
+      : hrs < 48 ? `${Math.floor(hrs)} h left`
+      : `until ${new Date(at).toLocaleDateString()}`;
+    el.append(' \u00b7 ', h('span', { className: hrs < 24 ? 'soon' : '', textContent: text, title: `Expires ${new Date(at).toLocaleString()}` }));
+  }
+}
+
 // ---------- init ----------
 async function init() {
   const state = await run(window.api.getState);
@@ -240,8 +260,20 @@ async function init() {
   $('item-price').value = state.item.price || '';
   $('item-info').value = state.item.info || '';
   $('chrome-path').value = state.settings.chromePath || '';
+  $('typing-delay').value = state.settings.typingDelay ?? 30;
+  $('parallel').value = state.settings.parallel ?? 0;
   $('close-done').checked = state.settings.closeWhenDone !== false;
+  $('block-images').checked = !!state.settings.blockImages;
   render(state.snapshot);
+
+  const li = await run(window.api.license.info);
+  if (li) { lic = li; renderLicense(); }
+  window.api.license.onUpdate((info) => { lic = info; renderLicense(); });
+  setInterval(renderLicense, 60000);
+  $('btn-logout').addEventListener('click', async () => {
+    if (snap && snap.running) return toast('Stop the automation before logging out.', true);
+    if (confirm('Log out? You will need your username and license key to log in again.')) await run(window.api.license.logout);
+  });
 
   window.api.onUpdate(render);
   window.api.onLog(addLog);
@@ -251,7 +283,13 @@ async function init() {
   }));
   ['item-name', 'item-price', 'item-info'].forEach((id) => $(id).addEventListener('input', saveItem));
   $('chrome-path').addEventListener('input', () => debounce('chrome', () => window.api.saveSettings({ chromePath: $('chrome-path').value.trim() })));
+  const saveNumbers = () => debounce('numbers', () => window.api.saveSettings({
+    typingDelay: $('typing-delay').value.trim(), parallel: $('parallel').value.trim(),
+  }));
+  $('typing-delay').addEventListener('input', saveNumbers);
+  $('parallel').addEventListener('input', saveNumbers);
   $('close-done').addEventListener('change', () => window.api.saveSettings({ closeWhenDone: $('close-done').checked }));
+  $('block-images').addEventListener('change', () => window.api.saveSettings({ blockImages: $('block-images').checked }));
 
   $('tabs').addEventListener('click', (e) => {
     const tab = e.target.dataset && e.target.dataset.tab;
@@ -264,9 +302,9 @@ async function init() {
   $('filters').addEventListener('click', (e) => {
     if (!e.target.dataset || !e.target.dataset.filter) return;
     filter = e.target.dataset.filter;
-    renderRecipients();
+    loadRecipients();
   });
-  $('search').addEventListener('input', (e) => { query = e.target.value; renderRecipients(); });
+  $('search').addEventListener('input', (e) => debounce('search', () => { query = e.target.value; loadRecipients(); }, 200));
 
   // accounts
   $('btn-add-accounts').addEventListener('click', () => askText('dlg-accounts', 'accounts-text', 'accounts-confirm',
@@ -278,23 +316,29 @@ async function init() {
     if (ok) toast('Chrome windows are open. Finish logging in to each one, then start.');
   });
 
-  // recipients (always for the selected account)
+  // recipients: one list shared by every account
   $('btn-add-recipients').addEventListener('click', () => {
-    const acc = selected();
-    if (!acc) return;
-    $('recipients-dlg-note').textContent = `For ${acc.email}. One recipient per line as firstname,lastname,email.`;
     askText('dlg-recipients', 'recipients-text', 'recipients-confirm',
-      async (text) => summary(await run(window.api.addRecipients, acc.id, text), 'recipient'));
+      async (text) => summary(await run(window.api.addRecipients, text), 'recipient'));
   });
-  $('btn-import-recipients').addEventListener('click', async () => {
-    const acc = selected();
-    if (acc) summary(await run(window.api.importRecipients, acc.id), 'recipient');
+  $('btn-import-recipients').addEventListener('click', async () => summary(await run(window.api.importRecipients), 'recipient'));
+  $('btn-retry').addEventListener('click', () => run(window.api.retryFailed));
+  // "Remove from Created": back to Pending, nothing deleted. The list redraws straight away.
+  const uncreate = async (ids) => {
+    const res = await run(window.api.uncreate, ids);
+    if (!res) return;
+    toast(res.changed ? `${plural(res.changed, 'recipient')} moved back to Pending. Start or Resume creates new orders for them.` : 'Nothing to move.');
+    loadRecipients(true);
+  };
+  $('btn-clear-created').addEventListener('click', () => {
+    if (confirm(`Move all ${plural(snap.stats.created, 'created recipient')} back to Pending? They stay in the list and their existing Wix orders are not cancelled. Start or Resume will create a new order for each.`)) uncreate('all');
   });
-  $('btn-retry').addEventListener('click', () => { const a = selected(); if (a) run(window.api.retryFailed, a.id); });
-  $('btn-clear-created').addEventListener('click', () => { const a = selected(); if (a) run(window.api.clearRecipients, a.id, 'created'); });
+  $('recipient-list').addEventListener('click', (e) => {
+    const id = e.target.dataset && e.target.dataset.uncreate;
+    if (id) { e.target.disabled = true; uncreate([id]); }
+  });
   $('btn-clear-all').addEventListener('click', () => {
-    const a = selected();
-    if (a && confirm(`Remove all ${plural(a.total, 'recipient')} from ${a.email}?`)) run(window.api.clearRecipients, a.id, 'all');
+    if (confirm(`Remove all ${plural(snap.stats.recipients, 'recipient')} from the shared list?`)) run(window.api.clearRecipients, 'all');
   });
 
   // run controls
@@ -310,4 +354,8 @@ async function init() {
   $('btn-clear-log').addEventListener('click', () => $('log').replaceChildren());
 }
 
-init();
+init().catch((err) => {
+  console.error(err);
+  const t = document.getElementById('toast');
+  if (t) { t.textContent = `The app could not start: ${err.message}. Reinstall all files from the latest version.`; t.className = 'toast bad'; t.hidden = false; }
+});
